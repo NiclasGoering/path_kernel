@@ -6,6 +6,8 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import math
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
@@ -180,6 +182,78 @@ def pairwise_cosine(X: torch.Tensor, Xp: torch.Tensor, eps: float = 1e-12) -> to
     num = (x * xp).sum(dim=1)
     denom = torch.sqrt((x * x).sum(dim=1) * (xp * xp).sum(dim=1)).clamp_min(eps)
     return num / denom
+
+
+def _within_class_offdiag_mean(K: torch.Tensor, labels: Optional[torch.Tensor]) -> float:
+    if labels is None:
+        return float("nan")
+    if K.numel() == 0:
+        return float("nan")
+    labels = labels.to(device=K.device)
+    valid = labels >= 0
+    if valid.sum() < 2:
+        return float("nan")
+    y = labels[valid]
+    K_sub = K[valid][:, valid]
+    same = y.unsqueeze(0) == y.unsqueeze(1)
+    offdiag = ~torch.eye(y.shape[0], dtype=torch.bool, device=K.device)
+    mask = same & offdiag
+    if mask.sum() == 0:
+        return float("nan")
+    return float(K_sub[mask].mean().item())
+
+
+@torch.no_grad()
+def _select_probe_subset(
+    X: torch.Tensor,
+    y: torch.Tensor,
+    max_samples: Optional[int],
+    seed: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if max_samples is None or max_samples <= 0 or X.shape[0] <= max_samples:
+        return X, y
+    g = torch.Generator(device=X.device)
+    g.manual_seed(int(seed))
+    idx = torch.randperm(X.shape[0], generator=g, device=X.device)[:max_samples]
+    return X[idx], y[idx]
+
+
+def _within_class_grad_cosine(
+    model: nn.Module,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    loss_fn: str,
+    num_classes: int,
+    max_samples: Optional[int],
+    seed: int,
+) -> float:
+    X_sub, y_sub = _select_probe_subset(X, y, max_samples, seed)
+    params = [p for p in model.parameters() if p.requires_grad]
+    if not params or X_sub.numel() == 0:
+        return float("nan")
+    grads = []
+    model.eval()
+    for i in range(X_sub.shape[0]):
+        model.zero_grad(set_to_none=True)
+        out = model(X_sub[i:i + 1])
+        logits = out[0] if isinstance(out, (list, tuple)) else out
+        if loss_fn == "mse":
+            y_onehot = F.one_hot(y_sub[i:i + 1], num_classes=num_classes).to(dtype=logits.dtype)
+            loss = F.mse_loss(logits, y_onehot)
+        else:
+            loss = F.cross_entropy(logits, y_sub[i:i + 1])
+        grad_tensors = torch.autograd.grad(loss, params, retain_graph=False, create_graph=False, allow_unused=False)
+        grads.append(torch.cat([g.reshape(-1) for g in grad_tensors]))
+    G = torch.stack(grads, dim=0)
+    norms = torch.linalg.norm(G, dim=1)
+    valid = norms > 0
+    if valid.sum() < 2:
+        return float("nan")
+    G_norm = G / norms.clamp_min(1e-12).unsqueeze(1)
+    sim = G_norm @ G_norm.T
+    labels = y_sub.clone()
+    labels[~valid] = -1
+    return _within_class_offdiag_mean(sim, labels)
 
 
 def compute_geometric_mean_kernel(layer_kernels: List[torch.Tensor], eps: float = 1e-12) -> torch.Tensor:
@@ -389,6 +463,39 @@ def _dual_ridge_readout_cpu(
     return {"train_acc": train_acc, "test_acc": test_acc, "frac_active": frac_active}
 
 
+def _coerce_seeds(seed_value: Any) -> List[int]:
+    if isinstance(seed_value, (list, tuple)):
+        return [int(s) for s in seed_value]
+    return [int(seed_value)]
+
+
+def _run_seed_subprocesses(args: argparse.Namespace, seeds: List[int], parallel: bool) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    base_cmd = [sys.executable, str(Path(__file__).resolve()), "--config", args.config]
+    for item in args.set:
+        base_cmd += ["--set", item]
+
+    if parallel:
+        procs = []
+        for idx, seed in enumerate(seeds):
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+            env["CUDA_VISIBLE_DEVICES"] = str(idx)
+            cmd = base_cmd + ["--set", f"seed={seed}"]
+            procs.append(subprocess.Popen(cmd, env=env, cwd=str(repo_root)))
+        codes = [p.wait() for p in procs]
+        if any(code != 0 for code in codes):
+            raise RuntimeError(f"One or more seed runs failed: {codes}")
+    else:
+        for seed in seeds:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+            cmd = base_cmd + ["--set", f"seed={seed}"]
+            ret = subprocess.call(cmd, env=env, cwd=str(repo_root))
+            if ret != 0:
+                raise RuntimeError(f"Seed run failed with exit code {ret} (seed={seed})")
+
+
 # -------------------- MAIN --------------------
 
 def main() -> None:
@@ -405,6 +512,25 @@ def main() -> None:
         overrides.append((k.strip(), v.strip()))
 
     cfg = apply_overrides(load_json(args.config), overrides)
+    seeds = _coerce_seeds(cfg.get("seed", 0))
+    if len(seeds) > 1:
+        tr_cfg = cfg.get("training", {})
+        device_str = str(tr_cfg.get("device", "cuda")).lower()
+        parallel = False
+        if device_str in ("cuda", "gpu") and torch.cuda.is_available():
+            n_gpus = torch.cuda.device_count()
+            if n_gpus >= len(seeds):
+                parallel = True
+
+        if parallel:
+            print(f"[INFO] Running {len(seeds)} seeds in parallel across {len(seeds)} GPUs")
+        else:
+            if device_str in ("cuda", "gpu"):
+                print("[INFO] Running seeds serially (insufficient GPUs or non-parallel device)")
+            else:
+                print("[INFO] Running seeds serially (device is not CUDA)")
+        _run_seed_subprocesses(args, seeds, parallel=parallel)
+        return
 
     if datasets is None or transforms is None:
         raise RuntimeError("torchvision is required for CIFAR-10. Please install torchvision.")
@@ -662,6 +788,11 @@ def main() -> None:
     metrics_enabled = bool(met_cfg.get("enabled", True))
     every_epochs = int(met_cfg.get("every_epochs", 1))
 
+    grad_cos_cfg = met_cfg.get("grad_cosine", {})
+    grad_cos_enabled = bool(grad_cos_cfg.get("enabled", True))
+    grad_cos_max_samples = int(grad_cos_cfg.get("max_samples", 1024))
+    grad_cos_seed = int(grad_cos_cfg.get("seed", seed + 4567))
+
     sketch_cfg = GateSketchConfig(
         spatial_pool=int(met_cfg.get("gates", {}).get("spatial_pool", 4)),
         flatten_order=str(met_cfg.get("gates", {}).get("flatten_order", "NCHW")),
@@ -715,6 +846,7 @@ def main() -> None:
         "G_V_cka", "G_V_fro",
         "G_S_train", "G_S_test", "G_S_gap",
         "gate_rank", "gate_effective_rank",
+        "gate_rank_centered", "gate_effective_rank_centered",
         "G_KTA_train", "G_KTA_test",
         "gate_geo_rank", "gate_geo_effective_rank",
         "G_S_train_perlayer", "G_S_test_perlayer", "G_S_gap_perlayer",
@@ -727,6 +859,7 @@ def main() -> None:
         "path_rank", "path_effective_rank",
         "H_V_cka", "H_V_fro",
         "hidden_rank", "hidden_effective_rank",
+        "grad_within_class_cos",
         "ode_mobility_mean", "ode_mobility_max", "ode_bottleneck",
         "ode_bottleneck_cent", "ode_bottleneck_off", "ode_bottleneck_norm",
         "ode_r_PR_min", "ode_r_PR_min_norm",
@@ -886,6 +1019,21 @@ def main() -> None:
         }
 
         if is_metrics_epoch:
+            model.eval()
+            if grad_cos_enabled:
+                grad_cos = _within_class_grad_cosine(
+                    model,
+                    X_train_eval,
+                    y_train_probe,
+                    loss_fn,
+                    num_classes,
+                    grad_cos_max_samples,
+                    grad_cos_seed + epoch,
+                )
+                row["grad_within_class_cos"] = float(grad_cos)
+            else:
+                row["grad_within_class_cos"] = float("nan")
+
             # ---- HEAVY METRICS IN INFERENCE MODE ----
             # FIX: Empty cache and init hooks HERE
             _maybe_empty_cache(device)
@@ -911,10 +1059,13 @@ def main() -> None:
                     K_gate_cpu = _cpu(K_gate, dtype=torch.float32)
                     layer_kernels_cpu = [_cpu(K, dtype=torch.float16) for K in layer_kernels]
 
-                    # Rank on centered gate kernel
-                    rank_m = kernel_rank_metrics(center_kernel(K_gate_cpu), rank_cfg)
-                    row["gate_rank"] = rank_m["rank"]
-                    row["gate_effective_rank"] = rank_m["effective_rank"]
+                    # Rank on uncentered gate kernel (primary) + centered variant
+                    rank_uncentered = kernel_rank_metrics(K_gate_cpu, rank_cfg)
+                    row["gate_rank"] = rank_uncentered["rank"]
+                    row["gate_effective_rank"] = rank_uncentered["effective_rank"]
+                    rank_centered = kernel_rank_metrics(center_kernel(K_gate_cpu), rank_cfg)
+                    row["gate_rank_centered"] = rank_centered["rank"]
+                    row["gate_effective_rank_centered"] = rank_centered["effective_rank"]
 
                     # Geometric mean kernel rank
                     if n_layers > 0:

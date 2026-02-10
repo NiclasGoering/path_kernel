@@ -35,3 +35,21 @@
 *.pyzw
 *.pyzwz
 *.gz
+*.pt
+*.html
+*.mat
+*.json
+*.yaml
+*.yml
+*.csv
+*.txt
+*.log
+*.err
+*.out
+*.err.log
+*.out.log
+*.err.log.gz
+*.out.log.gz
+
+# Dataset files (too large for GitHub)
+data/

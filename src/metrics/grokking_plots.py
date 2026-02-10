@@ -331,6 +331,42 @@ def plot_swap_matrix(
     plt.close()
 
 
+def plot_swap_asymmetry_matrix(
+    acc_matrix: np.ndarray,
+    epochs: List[int],
+    out_path: Path,
+    title: str = "Swap Asymmetry: acc(W_i,G_j) - acc(W_j,G_i)",
+) -> None:
+    """Plot asymmetry heatmap for swap matrix."""
+    fig, ax = plt.subplots(figsize=(10, 8))
+    asym = acc_matrix - acc_matrix.T
+    vmax = float(np.max(np.abs(asym))) if asym.size else 1.0
+    im = ax.imshow(asym, cmap='coolwarm', aspect='auto', vmin=-vmax, vmax=vmax)
+    plt.colorbar(im, ax=ax, label='Asymmetry')
+    ax.set_xlabel('Gates from Epoch', fontsize=11)
+    ax.set_ylabel('Weights from Epoch', fontsize=11)
+    ax.set_title(title, fontsize=12, fontweight='bold')
+
+    n = len(epochs)
+    if n <= 15:
+        ax.set_xticks(range(n))
+        ax.set_yticks(range(n))
+        ax.set_xticklabels(epochs, fontsize=8)
+        ax.set_yticklabels(epochs, fontsize=8)
+    else:
+        tick_spacing = max(1, n // 10)
+        tick_positions = list(range(0, n, tick_spacing))
+        ax.set_xticks(tick_positions)
+        ax.set_yticks(tick_positions)
+        ax.set_xticklabels([epochs[i] for i in tick_positions], fontsize=8)
+        ax.set_yticklabels([epochs[i] for i in tick_positions], fontsize=8)
+
+    plt.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_path, dpi=150, bbox_inches='tight')
+    plt.close()
+
+
 def plot_jacobian_decomposition(
     epochs: List[int],
     kta_W: List[float],
@@ -781,4 +817,3 @@ def plot_all_grokking_timeseries(
         )
     
     print(f"✓ Grokking time series plots saved to {out_dir}")
-

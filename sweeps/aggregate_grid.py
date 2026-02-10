@@ -19,9 +19,12 @@ def load_json(path: Path) -> Dict[str, Any]:
 def read_metrics_csv(path: Path) -> Dict[str, np.ndarray]:
     with path.open("r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        cols: Dict[str, List[float]] = {k: [] for k in reader.fieldnames or []}
+        fieldnames = [k for k in (reader.fieldnames or []) if k is not None]
+        cols: Dict[str, List[float]] = {k: [] for k in fieldnames}
         for row in reader:
             for k, v in row.items():
+                if k is None:
+                    continue
                 try:
                     cols[k].append(float(v))
                 except Exception:
@@ -178,6 +181,11 @@ def main() -> None:
         dirichlet_path_E_final = last_finite(m["dirichlet_path_E"]) if "dirichlet_path_E" in m else float("nan")
         dirichlet_path_E_norm_final = last_finite(m["dirichlet_path_E_norm"]) if "dirichlet_path_E_norm" in m else float("nan")
 
+        # Circulant gate kernel metrics
+        gate_circulant_error_final = last_finite(m["gate_circulant_error"]) if "gate_circulant_error" in m else float("nan")
+        gate_toeplitz_error_final = last_finite(m["gate_toeplitz_error"]) if "gate_toeplitz_error" in m else float("nan")
+        gate_sum_effective_rank_final = last_finite(m["gate_sum_effective_rank"]) if "gate_sum_effective_rank" in m else float("nan")
+
         records.append({
             "run_dir": str(rd),
             "alpha": alpha,
@@ -209,6 +217,9 @@ def main() -> None:
             "mem_d_eff_path_final": mem_d_eff_path_final,
             "dirichlet_path_E_final": dirichlet_path_E_final,
             "dirichlet_path_E_norm_final": dirichlet_path_E_norm_final,
+            "gate_circulant_error_final": gate_circulant_error_final,
+            "gate_toeplitz_error_final": gate_toeplitz_error_final,
+            "gate_sum_effective_rank_final": gate_sum_effective_rank_final,
             "metrics": m,
         })
 
@@ -979,15 +990,26 @@ def main() -> None:
 
     # ---- Test error and metrics side-by-side plots ----
     def plot_test_error_and_metrics() -> None:
+        gate_metric_key = "gate_within_class_hamming"
+        gate_metric_label = "Within-Class Hamming Distance"
+        if any("gate_mse_within" in r["metrics"] for r in records):
+            gate_metric_key = "gate_mse_within"
+            gate_metric_label = "Within-Class Gate MSE"
+
+        r_pr_min_key = "ode_r_PR_min_norm" if any("ode_r_PR_min_norm" in r["metrics"] for r in records) else "ode_r_PR_min"
+        r_pr_min_label = "r_PR_min (norm)" if r_pr_min_key == "ode_r_PR_min_norm" else "r_PR_min"
+
         metrics_to_plot = [
             ("gate_effective_rank", "Gate Effective Rank"),
-            ("gate_within_class_hamming", "Within-Class Hamming Distance"),
+            (gate_metric_key, gate_metric_label),
             ("ode_bottleneck_off", "Bottleneck Off-Diagonal"),
             ("shap_gate_share", "Shapley Gate Share"),
             ("G_S_train", "Gate Stability Train"),
+            (r_pr_min_key, r_pr_min_label),
+            ("path_effective_rank", "Path Effective Rank"),
         ]
 
-        fig, axes = plt.subplots(2, 5, figsize=(24, 10))
+        fig, axes = plt.subplots(2, len(metrics_to_plot), figsize=(4.8 * len(metrics_to_plot), 10))
 
         alpha_wd_pairs = sorted(set((r["alpha"], r["weight_decay"]) for r in records if np.isfinite(r["alpha"]) and np.isfinite(r["weight_decay"])))
         n_combos = len(alpha_wd_pairs)

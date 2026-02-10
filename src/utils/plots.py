@@ -48,10 +48,29 @@ def plot_run_timeseries(metrics: List[Dict[str, float]], out_dir: Path) -> None:
 
     # Accuracy
     if "train_acc" in metrics[0] and "test_acc" in metrics[0]:
-        _plot_lines(xs, {
+        series = {
             "train_acc": [m.get("train_acc", float("nan")) for m in metrics],
             "test_acc": [m.get("test_acc", float("nan")) for m in metrics],
-        }, "Accuracy vs epoch", "epoch", "accuracy", out_dir / "accuracy_vs_epoch.png")
+        }
+        if "test_acc_scrambled" in metrics[0]:
+            series["test_acc_scrambled"] = [m.get("test_acc_scrambled", float("nan")) for m in metrics]
+        _plot_lines(xs, series, "Accuracy vs epoch", "epoch", "accuracy", out_dir / "accuracy_vs_epoch.png")
+
+    # Gate cosine similarity (within/between class)
+    if "gate_cos_sim_within" in metrics[0]:
+        series = {
+            "within": [m.get("gate_cos_sim_within", float("nan")) for m in metrics],
+            "between": [m.get("gate_cos_sim_between", float("nan")) for m in metrics],
+        }
+        if "gate_cos_sim_gap" in metrics[0]:
+            series["gap"] = [m.get("gate_cos_sim_gap", float("nan")) for m in metrics]
+        _plot_lines(xs, series, "Gate cosine similarity vs epoch", "epoch", "cosine similarity",
+                    out_dir / "gate_cosine_similarity_vs_epoch.png")
+    if "gate_cos_reg_loss" in metrics[0]:
+        _plot_lines(xs, {
+            "gate_cos_reg_loss": [m.get("gate_cos_reg_loss", float("nan")) for m in metrics],
+            "gate_cos_barrier_loss": [m.get("gate_cos_barrier_loss", float("nan")) for m in metrics],
+        }, "Gate cosine regularization vs epoch", "epoch", "loss", out_dir / "gate_cosine_reg_vs_epoch.png")
 
     # Full Path Kernel Stability (product)
     if "S_train" in metrics[0]:
@@ -149,6 +168,58 @@ def plot_run_timeseries(metrics: List[Dict[str, float]], out_dir: Path) -> None:
             "H_KTA_test": [m.get("H_KTA_test", float("nan")) for m in metrics],
         }, "Hidden layer kernel target alignment vs epoch", "epoch", "KTA", out_dir / "hidden_kta_vs_epoch.png")
 
+    # Gate Kernel Class Similarity Signal
+    if "G_signal_train" in metrics[0]:
+        _plot_lines(xs, {
+            "G_signal_train": [m.get("G_signal_train", float("nan")) for m in metrics],
+            "G_signal_test": [m.get("G_signal_test", float("nan")) for m in metrics],
+        }, "Gate kernel class signal vs epoch", "epoch", "signal", out_dir / "gate_signal_vs_epoch.png")
+
+    # Hidden Kernel Class Similarity Signal
+    if "H_signal_train" in metrics[0]:
+        _plot_lines(xs, {
+            "H_signal_train": [m.get("H_signal_train", float("nan")) for m in metrics],
+            "H_signal_test": [m.get("H_signal_test", float("nan")) for m in metrics],
+        }, "Hidden kernel class signal vs epoch", "epoch", "signal", out_dir / "hidden_signal_vs_epoch.png")
+
+    # Gate Kernel Class Similarity Ratio (rho)
+    if "G_rho_train" in metrics[0]:
+        _plot_lines(xs, {
+            "G_rho_train": [m.get("G_rho_train", float("nan")) for m in metrics],
+            "G_rho_test": [m.get("G_rho_test", float("nan")) for m in metrics],
+        }, "Gate kernel class rho vs epoch", "epoch", "rho", out_dir / "gate_rho_vs_epoch.png")
+
+    # Hidden Kernel Class Similarity Ratio (rho)
+    if "H_rho_train" in metrics[0]:
+        _plot_lines(xs, {
+            "H_rho_train": [m.get("H_rho_train", float("nan")) for m in metrics],
+            "H_rho_test": [m.get("H_rho_test", float("nan")) for m in metrics],
+        }, "Hidden kernel class rho vs epoch", "epoch", "rho", out_dir / "hidden_rho_vs_epoch.png")
+
+    # Two-block fit quality (R^2), gate kernel
+    if "G_two_block_r2_raw_train" in metrics[0]:
+        _plot_lines(xs, {
+            "G_two_block_r2_raw_train": [m.get("G_two_block_r2_raw_train", float("nan")) for m in metrics],
+            "G_two_block_r2_raw_test": [m.get("G_two_block_r2_raw_test", float("nan")) for m in metrics],
+        }, "Gate two-block R^2 vs epoch (raw)", "epoch", "R^2", out_dir / "gate_two_block_r2_raw_vs_epoch.png")
+    if "G_two_block_r2_cent_train" in metrics[0]:
+        _plot_lines(xs, {
+            "G_two_block_r2_cent_train": [m.get("G_two_block_r2_cent_train", float("nan")) for m in metrics],
+            "G_two_block_r2_cent_test": [m.get("G_two_block_r2_cent_test", float("nan")) for m in metrics],
+        }, "Gate two-block R^2 vs epoch (centered)", "epoch", "R^2", out_dir / "gate_two_block_r2_cent_vs_epoch.png")
+
+    # Two-block fit quality (R^2), hidden kernel
+    if "H_two_block_r2_raw_train" in metrics[0]:
+        _plot_lines(xs, {
+            "H_two_block_r2_raw_train": [m.get("H_two_block_r2_raw_train", float("nan")) for m in metrics],
+            "H_two_block_r2_raw_test": [m.get("H_two_block_r2_raw_test", float("nan")) for m in metrics],
+        }, "Hidden two-block R^2 vs epoch (raw)", "epoch", "R^2", out_dir / "hidden_two_block_r2_raw_vs_epoch.png")
+    if "H_two_block_r2_cent_train" in metrics[0]:
+        _plot_lines(xs, {
+            "H_two_block_r2_cent_train": [m.get("H_two_block_r2_cent_train", float("nan")) for m in metrics],
+            "H_two_block_r2_cent_test": [m.get("H_two_block_r2_cent_test", float("nan")) for m in metrics],
+        }, "Hidden two-block R^2 vs epoch (centered)", "epoch", "R^2", out_dir / "hidden_two_block_r2_cent_vs_epoch.png")
+
     # Gate Mobility (per layer, color coded)
     # Find all M_gate_L* keys
     mobility_keys = sorted([k for k in metrics[0].keys() if k.startswith("M_gate_L")])
@@ -166,6 +237,12 @@ def plot_run_timeseries(metrics: List[Dict[str, float]], out_dir: Path) -> None:
             "M_gate_mean": [m.get("M_gate_mean", float("nan")) for m in metrics],
             "M_gate_max": [m.get("M_gate_max", float("nan")) for m in metrics],
         }, "Aggregate Gate Mobility vs epoch", "epoch", "M_gate", out_dir / "gate_mobility_agg_vs_epoch.png")
+
+    # Within-class gradient cosine similarity
+    if "grad_within_class_cos" in metrics[0]:
+        _plot_lines(xs, {
+            "grad_within_class_cos": [m.get("grad_within_class_cos", float("nan")) for m in metrics],
+        }, "Within-class gradient cosine similarity vs epoch", "epoch", "cosine", out_dir / "grad_within_class_cos_vs_epoch.png")
 
     # Distance to flip (per layer, color coded)
     dflip_keys = sorted([k for k in metrics[0].keys() if k.startswith("d_flip_L")])
@@ -356,3 +433,43 @@ def plot_run_timeseries(metrics: List[Dict[str, float]], out_dir: Path) -> None:
         _plot_lines(xs, {
             "jac_gate_share_kernel": [m.get("jac_gate_share_kernel", float("nan")) for m in metrics],
         }, "Jacobian Gate Share in Kernel Space vs epoch", "epoch", "s_G^K", out_dir / "grok_jacobian_share_vs_epoch.png")
+
+
+def plot_ablation_accuracy(metrics: List[Dict[str, float]], out_dir: Path) -> None:
+    if not metrics:
+        return
+    xs = [m["epoch"] for m in metrics]
+    train_acc = [m.get("train_acc", float("nan")) for m in metrics]
+    test_acc = [m.get("test_acc", float("nan")) for m in metrics]
+    ablation_acc = [m.get("ablation_test_acc", float("nan")) for m in metrics]
+    ablation_weights = [m.get("ablation_weights_test_acc", float("nan")) for m in metrics]
+    ablation_gates = [m.get("ablation_gates_test_acc", float("nan")) for m in metrics]
+
+    valid_ablation = [(x, y) for x, y in zip(xs, ablation_acc) if not math.isnan(y)]
+    valid_weights = [(x, y) for x, y in zip(xs, ablation_weights) if not math.isnan(y)]
+    valid_gates = [(x, y) for x, y in zip(xs, ablation_gates) if not math.isnan(y)]
+
+    if not valid_ablation and not valid_weights and not valid_gates:
+        return
+
+    plt.figure(figsize=(8, 5))
+    plt.plot(xs, train_acc, label="train_acc", linestyle="-", linewidth=1.5)
+    plt.plot(xs, test_acc, label="test_acc", linestyle="-", linewidth=1.5)
+    if valid_ablation:
+        valid_xs, valid_ys = zip(*valid_ablation)
+        plt.plot(valid_xs, valid_ys, label="ablation_test_acc", linestyle="--", marker="o", markersize=3, linewidth=1.2)
+    if valid_weights:
+        valid_xs, valid_ys = zip(*valid_weights)
+        plt.plot(valid_xs, valid_ys, label="weights_only_test_acc", linestyle="--", marker="s", markersize=3, linewidth=1.2)
+    if valid_gates:
+        valid_xs, valid_ys = zip(*valid_gates)
+        plt.plot(valid_xs, valid_ys, label="gates_only_test_acc", linestyle=":", marker="^", markersize=3, linewidth=1.2)
+    plt.title("Accuracy vs epoch (baseline vs ablation)")
+    plt.xlabel("epoch")
+    plt.ylabel("accuracy")
+    plt.legend(loc="best", fontsize=8)
+    plt.grid(True, alpha=0.3)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(out_dir / "accuracy_ablation_vs_epoch.png", dpi=180)
+    plt.close()

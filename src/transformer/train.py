@@ -5,6 +5,9 @@ Training script for Transformer grokking experiments with tournament gates.
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
@@ -51,6 +54,86 @@ def _accuracy(logits: torch.Tensor, y: torch.Tensor) -> float:
     return float((preds == y).float().mean().item())
 
 
+def _kernel_class_similarity_stats(
+    K: torch.Tensor,
+    y: torch.Tensor,
+    eps: float = 1e-12,
+) -> Dict[str, float]:
+    """Compute diagonal/within/between means and signal ratios for a kernel."""
+    B = K.shape[0]
+    if B == 0:
+        return {"d": float("nan"), "w": float("nan"), "b": float("nan"), "s": float("nan"), "rho": float("nan")}
+    diag = torch.diag(K)
+    d = diag.mean()
+    y_col = y.view(-1, 1)
+    same = y_col == y_col.T
+    eye = torch.eye(B, dtype=torch.bool, device=K.device)
+    same_off = same & ~eye
+    diff = ~same
+
+    def masked_mean(mask: torch.Tensor) -> torch.Tensor:
+        if mask.any():
+            return K[mask].mean()
+        return torch.tensor(float("nan"), device=K.device)
+
+    w = masked_mean(same_off)
+    b = masked_mean(diff)
+    denom = d - w
+    if torch.isfinite(denom) and torch.isfinite(w) and torch.isfinite(b) and torch.abs(denom) > eps:
+        s = (w - b) / denom
+    else:
+        s = torch.tensor(float("nan"), device=K.device)
+    if torch.isfinite(w) and torch.isfinite(b) and torch.abs(b) > eps:
+        rho = w / b
+    else:
+        rho = torch.tensor(float("nan"), device=K.device)
+    return {
+        "d": float(d.item()),
+        "w": float(w.item()),
+        "b": float(b.item()),
+        "s": float(s.item()),
+        "rho": float(rho.item()),
+    }
+
+
+def _two_block_fit(
+    K: torch.Tensor,
+    y: torch.Tensor,
+    eps: float = 1e-12,
+) -> Dict[str, float]:
+    """Least-squares two-block fit and residual ratio."""
+    B = K.shape[0]
+    if B == 0:
+        return {"d": float("nan"), "w": float("nan"), "b": float("nan"), "r2": float("nan"), "resid": float("nan")}
+    eye = torch.eye(B, dtype=torch.bool, device=K.device)
+    y_col = y.view(-1, 1)
+    same = y_col == y_col.T
+    diag_mask = eye
+    within_mask = same & ~eye
+    between_mask = ~same
+
+    d = K[diag_mask].mean()
+    w = K[within_mask].mean() if within_mask.any() else d
+    b = K[between_mask].mean() if between_mask.any() else torch.tensor(0.0, device=K.device, dtype=K.dtype)
+
+    J = torch.ones((B, B), device=K.device, dtype=K.dtype)
+    S = same.to(dtype=K.dtype)
+    I = eye.to(dtype=K.dtype)
+    Khat = b * J + (w - b) * S + (d - w) * I
+
+    froK = torch.norm(K, p="fro") + eps
+    froR = torch.norm(K - Khat, p="fro")
+    r2 = 1.0 - (froR * froR) / (froK * froK)
+    resid = froR / froK
+    return {
+        "d": float(d.item()),
+        "w": float(w.item()),
+        "b": float(b.item()),
+        "r2": float(r2.item()),
+        "resid": float(resid.item()),
+    }
+
+
 @torch.no_grad()
 def evaluate(
     model: TinyTransformer,
@@ -95,6 +178,111 @@ def sample_probe_tokens(dataset: TransformerModularAdditionDataset, n: int, seed
         tokens_list.append(tokens)
         labels_list.append(label)
     return torch.stack(tokens_list, dim=0), torch.tensor(labels_list, dtype=torch.long)
+
+
+def _coerce_seeds(seed_value: Any) -> List[int]:
+    if isinstance(seed_value, (list, tuple)):
+        return [int(s) for s in seed_value]
+    return [int(seed_value)]
+
+
+def _within_class_offdiag_mean(K: torch.Tensor, labels: Optional[torch.Tensor]) -> float:
+    if labels is None:
+        return float("nan")
+    if K.numel() == 0:
+        return float("nan")
+    labels = labels.to(device=K.device)
+    valid = labels >= 0
+    if valid.sum() < 2:
+        return float("nan")
+    y = labels[valid]
+    K_sub = K[valid][:, valid]
+    same = y.unsqueeze(0) == y.unsqueeze(1)
+    offdiag = ~torch.eye(y.shape[0], dtype=torch.bool, device=K.device)
+    mask = same & offdiag
+    if mask.sum() == 0:
+        return float("nan")
+    return float(K_sub[mask].mean().item())
+
+
+@torch.no_grad()
+def _select_probe_subset(
+    X: torch.Tensor,
+    y: torch.Tensor,
+    max_samples: Optional[int],
+    seed: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if max_samples is None or max_samples <= 0 or X.shape[0] <= max_samples:
+        return X, y
+    g = torch.Generator(device=X.device)
+    g.manual_seed(int(seed))
+    idx = torch.randperm(X.shape[0], generator=g, device=X.device)[:max_samples]
+    return X[idx], y[idx]
+
+
+def _within_class_grad_cosine(
+    model: TinyTransformer,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    loss_fn: str,
+    num_classes: int,
+    max_samples: Optional[int],
+    seed: int,
+) -> float:
+    X_sub, y_sub = _select_probe_subset(X, y, max_samples, seed)
+    params = [p for p in model.parameters() if p.requires_grad]
+    if not params or X_sub.numel() == 0:
+        return float("nan")
+    grads = []
+    model.eval()
+    for i in range(X_sub.shape[0]):
+        model.zero_grad(set_to_none=True)
+        out = model(X_sub[i:i + 1])
+        logits = out[0] if isinstance(out, (list, tuple)) else out
+        if loss_fn == "mse":
+            y_onehot = F.one_hot(y_sub[i:i + 1], num_classes=num_classes).to(dtype=logits.dtype)
+            loss = F.mse_loss(logits, y_onehot)
+        else:
+            loss = F.cross_entropy(logits, y_sub[i:i + 1])
+        grad_tensors = torch.autograd.grad(loss, params, retain_graph=False, create_graph=False, allow_unused=False)
+        grads.append(torch.cat([g.reshape(-1) for g in grad_tensors]))
+    G = torch.stack(grads, dim=0)
+    norms = torch.linalg.norm(G, dim=1)
+    valid = norms > 0
+    if valid.sum() < 2:
+        return float("nan")
+    G_norm = G / norms.clamp_min(1e-12).unsqueeze(1)
+    sim = G_norm @ G_norm.T
+    labels = y_sub.clone()
+    labels[~valid] = -1
+    return _within_class_offdiag_mean(sim, labels)
+
+
+def _run_seed_subprocesses(args: argparse.Namespace, seeds: List[int], parallel: bool) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    base_cmd = [sys.executable, str(Path(__file__).resolve()), "--config", args.config]
+    for item in args.set:
+        base_cmd += ["--set", item]
+
+    if parallel:
+        procs = []
+        for idx, seed in enumerate(seeds):
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+            env["CUDA_VISIBLE_DEVICES"] = str(idx)
+            cmd = base_cmd + ["--set", f"seed={seed}"]
+            procs.append(subprocess.Popen(cmd, env=env, cwd=str(repo_root)))
+        codes = [p.wait() for p in procs]
+        if any(code != 0 for code in codes):
+            raise RuntimeError(f"One or more seed runs failed: {codes}")
+    else:
+        for seed in seeds:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+            cmd = base_cmd + ["--set", f"seed={seed}"]
+            ret = subprocess.call(cmd, env=env, cwd=str(repo_root))
+            if ret != 0:
+                raise RuntimeError(f"Seed run failed with exit code {ret} (seed={seed})")
 
 
 @torch.no_grad()
@@ -446,6 +634,25 @@ def main() -> None:
 
     cfg = load_json(args.config)
     cfg = apply_overrides(cfg, overrides)
+    seeds = _coerce_seeds(cfg.get("seed", 0))
+    if len(seeds) > 1:
+        tr_cfg = cfg.get("training", {})
+        device_str = str(tr_cfg.get("device", "cuda")).lower()
+        parallel = False
+        if device_str in ("cuda", "gpu") and torch.cuda.is_available():
+            n_gpus = torch.cuda.device_count()
+            if n_gpus >= len(seeds):
+                parallel = True
+
+        if parallel:
+            print(f"[INFO] Running {len(seeds)} seeds in parallel across {len(seeds)} GPUs")
+        else:
+            if device_str in ("cuda", "gpu"):
+                print("[INFO] Running seeds serially (insufficient GPUs or non-parallel device)")
+            else:
+                print("[INFO] Running seeds serially (device is not CUDA)")
+        _run_seed_subprocesses(args, seeds, parallel=parallel)
+        return
 
     # Defaults
     exp = cfg.get("experiment", {})
@@ -634,7 +841,11 @@ def main() -> None:
     n_probe_train = int(probe_cfg.get("train", 1024))
     n_probe_test = int(probe_cfg.get("test", 1024))
 
-    probe_seed = int(probe_cfg.get("seed", seed + 12345))
+    probe_seed_raw = probe_cfg.get("seed", seed + 12345)
+    probe_seeds = _coerce_seeds(probe_seed_raw)
+    probe_seed = int(probe_seeds[0])
+    if len(probe_seeds) > 1:
+        print("[WARNING] metrics.probe.seed is a list; using the first value only")
 
     tokens_probe_train, y_probe_train = sample_probe_tokens(train_ds, n_probe_train, seed=probe_seed)
     tokens_probe_train = tokens_probe_train.to(device)
@@ -642,6 +853,11 @@ def main() -> None:
     tokens_probe_test, y_probe_test = sample_probe_tokens(test_ds, n_probe_test, seed=probe_seed + 1)
     tokens_probe_test = tokens_probe_test.to(device)
     y_probe_test = y_probe_test.to(device)
+
+    grad_cos_cfg = met_cfg.get("grad_cosine", {})
+    grad_cos_enabled = bool(grad_cos_cfg.get("enabled", True))
+    grad_cos_max_samples = int(grad_cos_cfg.get("max_samples", 1024))
+    grad_cos_seed = int(grad_cos_cfg.get("seed", seed + 4567))
 
     # Kernel probe set
     kernel_probe = probe_cfg.get("kernel_probe", {"mode": "union"})
@@ -717,6 +933,22 @@ def main() -> None:
         # Kernel Target Alignment
         "G_KTA_train", "G_KTA_test",
         "H_KTA_train", "H_KTA_test",
+        # Within-class gradient cosine
+        "grad_within_class_cos",
+        # Kernel class similarity stats (gate/hidden)
+        "G_d_train", "G_w_train", "G_b_train", "G_signal_train", "G_rho_train",
+        "G_d_test", "G_w_test", "G_b_test", "G_signal_test", "G_rho_test",
+        "H_d_train", "H_w_train", "H_b_train", "H_signal_train", "H_rho_train",
+        "H_d_test", "H_w_test", "H_b_test", "H_signal_test", "H_rho_test",
+        # Two-block fit quality (raw and centered kernels)
+        "G_two_block_r2_raw_train", "G_two_block_resid_raw_train",
+        "G_two_block_r2_raw_test", "G_two_block_resid_raw_test",
+        "G_two_block_r2_cent_train", "G_two_block_resid_cent_train",
+        "G_two_block_r2_cent_test", "G_two_block_resid_cent_test",
+        "H_two_block_r2_raw_train", "H_two_block_resid_raw_train",
+        "H_two_block_r2_raw_test", "H_two_block_resid_raw_test",
+        "H_two_block_r2_cent_train", "H_two_block_resid_cent_train",
+        "H_two_block_r2_cent_test", "H_two_block_resid_cent_test",
         # Path Alignment Velocity & Rank Budget Allocation
         "pav_path_train", "pav_gate_train",
         "pav_path_test", "pav_gate_test",
@@ -870,6 +1102,21 @@ def main() -> None:
 
         if is_metrics_epoch:
             model.eval()
+
+            # ===== WITHIN-CLASS GRADIENT COSINE =====
+            if grad_cos_enabled:
+                grad_cos = _within_class_grad_cosine(
+                    model,
+                    tokens_probe_train,
+                    y_probe_train,
+                    loss_fn,
+                    num_classes,
+                    grad_cos_max_samples,
+                    grad_cos_seed + epoch,
+                )
+                row["grad_within_class_cos"] = float(grad_cos)
+            else:
+                row["grad_within_class_cos"] = float("nan")
 
             # ===== FULL PATH KERNEL =====
             out = compute_transformer_path_kernel_matrix(model, tokens_kernel, kernel_cfg)
@@ -1038,11 +1285,13 @@ def main() -> None:
             # OPTIMIZED: Reuse gate kernel computations from above
             # out_gate already computed gate kernel for tokens_kernel, but we need train/test separately
             out_gate_train = compute_transformer_path_kernel_matrix(model, tokens_probe_train, gate_kernel_cfg)
-            K_gate_train = out_gate_train["K_norm"] if gate_kernel_cfg.normalize else out_gate_train["K"]
+            K_gate_train_raw = out_gate_train["K"]
+            K_gate_train = out_gate_train["K_norm"] if gate_kernel_cfg.normalize else K_gate_train_raw
             row["G_KTA_train"] = kernel_target_alignment(K_gate_train, y_probe_train)
 
             out_gate_test = compute_transformer_path_kernel_matrix(model, tokens_probe_test, gate_kernel_cfg)
-            K_gate_test = out_gate_test["K_norm"] if gate_kernel_cfg.normalize else out_gate_test["K"]
+            K_gate_test_raw = out_gate_test["K"]
+            K_gate_test = out_gate_test["K_norm"] if gate_kernel_cfg.normalize else K_gate_test_raw
             row["G_KTA_test"] = kernel_target_alignment(K_gate_test, y_probe_test)
 
             # Hidden KTA - reuse from path kernel computations
@@ -1063,6 +1312,64 @@ def main() -> None:
             G_test_denom = torch.sqrt(torch.clamp(G_test_diag, min=1e-12)).unsqueeze(1) * torch.sqrt(torch.clamp(G_test_diag, min=1e-12)).unsqueeze(0)
             G_test_norm = G_test / torch.clamp(G_test_denom, min=1e-12)
             row["H_KTA_test"] = kernel_target_alignment(G_test_norm, y_probe_test)
+
+            # ===== CLASS SIMILARITY SIGNALS (GATE + HIDDEN) =====
+            gate_stats_train = _kernel_class_similarity_stats(K_gate_train_raw, y_probe_train)
+            row["G_d_train"] = gate_stats_train["d"]
+            row["G_w_train"] = gate_stats_train["w"]
+            row["G_b_train"] = gate_stats_train["b"]
+            row["G_signal_train"] = gate_stats_train["s"]
+            row["G_rho_train"] = gate_stats_train["rho"]
+
+            gate_stats_test = _kernel_class_similarity_stats(K_gate_test_raw, y_probe_test)
+            row["G_d_test"] = gate_stats_test["d"]
+            row["G_w_test"] = gate_stats_test["w"]
+            row["G_b_test"] = gate_stats_test["b"]
+            row["G_signal_test"] = gate_stats_test["s"]
+            row["G_rho_test"] = gate_stats_test["rho"]
+
+            hidden_stats_train = _kernel_class_similarity_stats(G_train, y_probe_train)
+            row["H_d_train"] = hidden_stats_train["d"]
+            row["H_w_train"] = hidden_stats_train["w"]
+            row["H_b_train"] = hidden_stats_train["b"]
+            row["H_signal_train"] = hidden_stats_train["s"]
+            row["H_rho_train"] = hidden_stats_train["rho"]
+
+            hidden_stats_test = _kernel_class_similarity_stats(G_test, y_probe_test)
+            row["H_d_test"] = hidden_stats_test["d"]
+            row["H_w_test"] = hidden_stats_test["w"]
+            row["H_b_test"] = hidden_stats_test["b"]
+            row["H_signal_test"] = hidden_stats_test["s"]
+            row["H_rho_test"] = hidden_stats_test["rho"]
+
+            # ===== TWO-BLOCK FIT QUALITY (RAW + CENTERED) =====
+            gate_fit_raw_train = _two_block_fit(K_gate_train_raw, y_probe_train)
+            row["G_two_block_r2_raw_train"] = gate_fit_raw_train["r2"]
+            row["G_two_block_resid_raw_train"] = gate_fit_raw_train["resid"]
+            gate_fit_raw_test = _two_block_fit(K_gate_test_raw, y_probe_test)
+            row["G_two_block_r2_raw_test"] = gate_fit_raw_test["r2"]
+            row["G_two_block_resid_raw_test"] = gate_fit_raw_test["resid"]
+
+            gate_fit_cent_train = _two_block_fit(center_kernel(K_gate_train_raw), y_probe_train)
+            row["G_two_block_r2_cent_train"] = gate_fit_cent_train["r2"]
+            row["G_two_block_resid_cent_train"] = gate_fit_cent_train["resid"]
+            gate_fit_cent_test = _two_block_fit(center_kernel(K_gate_test_raw), y_probe_test)
+            row["G_two_block_r2_cent_test"] = gate_fit_cent_test["r2"]
+            row["G_two_block_resid_cent_test"] = gate_fit_cent_test["resid"]
+
+            hidden_fit_raw_train = _two_block_fit(G_train, y_probe_train)
+            row["H_two_block_r2_raw_train"] = hidden_fit_raw_train["r2"]
+            row["H_two_block_resid_raw_train"] = hidden_fit_raw_train["resid"]
+            hidden_fit_raw_test = _two_block_fit(G_test, y_probe_test)
+            row["H_two_block_r2_raw_test"] = hidden_fit_raw_test["r2"]
+            row["H_two_block_resid_raw_test"] = hidden_fit_raw_test["resid"]
+
+            hidden_fit_cent_train = _two_block_fit(center_kernel(G_train), y_probe_train)
+            row["H_two_block_r2_cent_train"] = hidden_fit_cent_train["r2"]
+            row["H_two_block_resid_cent_train"] = hidden_fit_cent_train["resid"]
+            hidden_fit_cent_test = _two_block_fit(center_kernel(G_test), y_probe_test)
+            row["H_two_block_r2_cent_test"] = hidden_fit_cent_test["r2"]
+            row["H_two_block_resid_cent_test"] = hidden_fit_cent_test["resid"]
 
             # ===== PATH ALIGNMENT VELOCITY & RANK BUDGET ALLOCATION =====
             # OPTIMIZED: Reuse path kernel computations from above
@@ -1288,4 +1595,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

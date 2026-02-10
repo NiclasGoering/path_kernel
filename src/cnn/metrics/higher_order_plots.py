@@ -353,9 +353,16 @@ def plot_top_pair_kta(
             kta = d.get(kta_key, float('nan'))
             layers = d.get(layers_key, 0)
             kta_vals.append(kta)
-            l = int(layers // 100)
-            m = int(layers % 100)
-            layer_labels.append(f"L{l}-L{m}")
+            try:
+                if not np.isfinite(layers):
+                    raise ValueError("non-finite layer encoding")
+                layer_int = int(layers)
+            except (TypeError, ValueError):
+                layer_labels.append("L?-L?")
+            else:
+                l = int(layer_int // 100)
+                m = int(layer_int % 100)
+                layer_labels.append(f"L{l}-L{m}")
         
         # Get dominant label for this pair
         valid_labels = [lb for lb, k in zip(layer_labels, kta_vals) if not np.isnan(k)]
@@ -551,4 +558,3 @@ def plot_all_higher_order_timeseries(
             )
     
     print(f"✓ Higher-order time series plots saved to {out_dir}")
-
